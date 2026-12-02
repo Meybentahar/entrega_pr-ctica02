@@ -1,0 +1,505 @@
+Meysem Bentahar, Javier Mora, Alvaro Cabello, Mohammed G.
+
+-- 3. Proveedores prioritarios
+SELECT table_name, column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'ecommerce_schema'
+ORDER BY table_name, ordinal_position;
+
+
+SELECT RANK() OVER (ORDER BY SUM(oi.price) DESC)  AS puesto,
+       p.product_category_name                    AS categoria,
+       COUNT(DISTINCT oi.order_id)                AS pedidos,
+       ROUND(SUM(oi.price)::numeric, 2)           AS volumen_eur,
+       ROUND(100.0 * SUM(oi.price)::numeric
+             / (SELECT SUM(price)::numeric FROM ecommerce_schema.order_items), 2) AS pct_sobre_total,
+       ROUND(AVG(oi.price)::numeric, 2)           AS precio_medio,
+       ROUND(AVG(oi.freight_value)::numeric, 2)   AS flete_medio,
+       ROUND(100.0 * COUNT(DISTINCT oi.order_id)
+             FILTER (WHERE o.order_delivered_customer_date::date
+                         > o.order_estimated_delivery_date::date)
+             / COUNT(DISTINCT oi.order_id), 2)    AS pct_entregas_tardias
+FROM ecommerce_schema.order_items oi
+JOIN ecommerce_schema.products p ON p.product_id = oi.product_id
+JOIN ecommerce_schema.orders o   ON o.order_id   = oi.order_id
+WHERE p.product_category_name IS NOT NULL
+GROUP BY p.product_category_name
+ORDER BY volumen_eur DESC
+LIMIT 5;
+
+WITH top5 AS (
+    SELECT p.product_category_name AS categoria
+    FROM ecommerce_schema.order_items oi
+    JOIN ecommerce_schema.products p ON p.product_id = oi.product_id
+    WHERE p.product_category_name IS NOT NULL
+    GROUP BY p.product_category_name
+    ORDER BY SUM(oi.price) DESC
+    LIMIT 5
+)
+SELECT p.product_category_name                                                 AS categoria,
+       COUNT(*)                                                                AS resenas,
+       ROUND(AVG(r.review_score), 2)                                           AS nota_media,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE r.review_score <= 2) / COUNT(*), 2) AS pct_resenas_1_2
+FROM ecommerce_schema.order_items oi
+JOIN ecommerce_schema.products p      ON p.product_id = oi.product_id
+JOIN top5 t                           ON t.categoria  = p.product_category_name
+JOIN ecommerce_schema.order_reviews r ON r.order_id   = oi.order_id
+GROUP BY p.product_category_name
+ORDER BY pct_resenas_1_2 DESC;
+
+
+-- 4. RESEÑAS NEGATIVAS
+
+SELECT
+    table_schema,
+    table_name
+FROM information_schema.tables
+WHERE table_type = 'BASE TABLE'
+  AND table_schema NOT IN ('pg_catalog', 'information_schema')
+ORDER BY table_schema, table_name;
+
+
+-- RETO: ANALISIS DE LAS 10 RESEÑAS MAS NEGATIVAS
+-- PASO 4: IDENTIFICACION DE COLUMNAS
+-- OBJETIVO: CONOCER LA ESTRUCTURA DE RESEÑAS Y PEDIDOS
+
+SELECT
+    table_schema,
+    table_name,
+    column_name,
+    data_type
+FROM information_schema.columns
+WHERE table_name IN ('order_reviews', 'orders')
+ORDER BY table_name, ordinal_position;
+
+
+
+-- RETO: ANALISIS DE LAS 10 RESEÑAS MAS NEGATIVAS
+-- PASO 5: SELECCION DE LAS 10 PEORES RESEÑAS
+-- OBJETIVO: RELACIONAR VALORACIONES CON SUS PEDIDOS
+
+SELECT
+    r.review_id,
+    r.order_id,
+    r.review_score,
+    r.review_creation_date,
+    o.order_status,
+    o.order_purchase_timestamp,
+    o.order_delivered_customer_date,
+    o.order_estimated_delivery_date,
+
+    -- Dias de diferencia entre entrega real y estimada
+    CASE
+        WHEN o.order_delivered_customer_date IS NOT NULL
+        THEN ROUND(
+            (EXTRACT(EPOCH FROM (
+                o.order_delivered_customer_date -
+                o.order_estimated_delivery_date
+            )) / 86400)::numeric, 2
+        )
+        ELSE NULL
+    END AS dias_diferencia_entrega
+
+FROM ecommerce_schema.order_reviews AS r
+
+LEFT JOIN ecommerce_schema.orders AS o
+    ON r.order_id = o.order_id
+
+ORDER BY
+    r.review_score ASC,
+    r.review_creation_date DESC
+
+LIMIT 10;
+
+-- RETO: ANALISIS DE LAS 10 RESEÑAS MAS NEGATIVAS
+-- PASO 6: DISTRIBUCION DE LAS VALORACIONES
+-- OBJETIVO: MEDIR LA FRECUENCIA DE RESEÑAS NEGATIVAS
+
+SELECT
+    review_score AS puntuacion,
+
+    COUNT(*) AS numero_resenas,
+
+    ROUND(
+        COUNT(*) * 100.0 /
+        SUM(COUNT(*)) OVER (),
+        2
+    ) AS porcentaje_total
+
+FROM ecommerce_schema.order_reviews
+
+
+
+-- RETO: ANALISIS DE LAS 10 RESEÑAS MAS NEGATIVAS
+-- PASO 7: VALORACIONES Y ESTADO DE LAS ENTREGAS
+-- OBJETIVO: COMPROBAR SI LOS RETRASOS INFLUYEN
+-- EN LAS VALORACIONES DE LOS CLIENTES
+
+WITH analisis_entregas AS (
+    SELECT
+        r.review_score,
+        CASE
+            WHEN o.order_delivered_customer_date IS NULL
+                THEN 'Sin fecha de entrega'
+
+            WHEN o.order_estimated_delivery_date IS NULL
+                THEN 'Sin fecha estimada'
+
+            WHEN DATE(o.order_delivered_customer_date)
+                 < DATE(o.order_estimated_delivery_date)
+                THEN 'Entrega anticipada'
+
+            WHEN DATE(o.order_delivered_customer_date)
+                 = DATE(o.order_estimated_delivery_date)
+                THEN 'Entrega en fecha'
+
+            ELSE 'Entrega con retraso'
+        END AS estado_entrega
+
+    FROM ecommerce_schema.order_reviews AS r
+
+    LEFT JOIN ecommerce_schema.orders AS o
+        ON r.order_id = o.order_id
+)
+
+SELECT
+    review_score AS puntuacion,
+    estado_entrega,
+    COUNT(*) AS numero_resenas,
+
+    ROUND(
+        COUNT(*) * 100.0 /
+        SUM(COUNT(*)) OVER (PARTITION BY review_score),
+        2
+    ) AS porcentaje_por_puntuacion
+
+FROM analisis_entregas
+
+GROUP BY
+    review_score,
+    estado_entrega
+
+ORDER BY
+    review_score ASC,
+    numero_resenas DESC;
+
+WITH analisis_entregas AS (
+    SELECT
+        r.review_score,
+        CASE
+            WHEN o.order_delivered_customer_date IS NULL
+                THEN 'Sin fecha de entrega'
+
+            WHEN o.order_estimated_delivery_date IS NULL
+                THEN 'Sin fecha estimada'
+
+            WHEN DATE(o.order_delivered_customer_date)
+                 < DATE(o.order_estimated_delivery_date)
+                THEN 'Entrega anticipada'
+
+            WHEN DATE(o.order_delivered_customer_date)
+                 = DATE(o.order_estimated_delivery_date)
+                THEN 'Entrega en fecha'
+
+            ELSE 'Entrega con retraso'
+        END AS estado_entrega
+
+    FROM ecommerce_schema.order_reviews AS r
+
+    LEFT JOIN ecommerce_schema.orders AS o
+        ON r.order_id = o.order_id
+)
+SELECT
+    review_score AS puntuacion,
+    estado_entrega,
+    COUNT(*) AS numero_resenas,
+    ROUND(
+        COUNT(*) * 100.0 /
+        SUM(COUNT(*)) OVER (PARTITION BY review_score),
+        2
+    ) AS porcentaje_por_puntuacion
+FROM analisis_entregas
+GROUP BY
+    review_score,
+    estado_entrega
+ORDER BY
+    review_score ASC,
+    numero_resenas DESC;	
+
+-- Seleccionamos las 10 peores reseñas
+SELECT
+    r.review_id,
+    r.order_id,
+    r.review_score,
+    o.order_status,
+    o.order_purchase_timestamp,
+    o.order_delivered_customer_date,
+    o.order_estimated_delivery_date
+FROM ecommerce_schema.order_reviews AS r
+LEFT JOIN ecommerce_schema.orders AS o
+    ON r.order_id = o.order_id
+WHERE r.review_score IS NOT NULL
+ORDER BY
+    r.review_score ASC,
+    o.order_purchase_timestamp DESC,
+    r.review_id ASC
+LIMIT 10;
+
+-- 5.¿Debemos preocuparnos por el servicio de envíos o su
+   nivel es adecuado?
+Tablas usadas:
+     orders        (order_id, customer_id, order_status,
+                    order_purchase_timestamp,
+                    order_delivered_customer_date,
+                    order_estimated_delivery_date)
+     customers     (customer_id, customer_city, customer_state)
+     order_items   (order_id, product_id, freight_value, ...)
+     order_reviews (review_id, order_id, review_score)
+
+   Criterios comunes:
+   - Fecha prometida   = order_estimated_delivery_date
+   - Fecha real        = order_delivered_customer_date
+   - Entrega TARDÍA    = día real > día prometido
+   - Retraso (días)    = día real - día prometido
+   - Tiempo de entrega = días entre compra y entrega real
+   - Pedidos NO entregados (sin fecha real o estado <> 'delivered') se
+     EXCLUYEN de % tardías y tiempos, y se analizan aparte (consulta 4).
+   - "Hoy" = última fecha de compra del dataset (no CURRENT_DATE),
+     porque los datos son históricos.
+   ===================================================================== */
+
+
+/* ---------------------------------------------------------------------
+   0. CALIDAD DE DATOS
+   --------------------------------------------------------------------- */
+
+/* 0.1 ¿Existe realmente un identificador de transportista?
+       Buscamos columnas tipo carrier / transport / shipp / logist /
+       seller / supplier en todo el esquema.
+       Resultado: NO hay ID de transportista. Solo existe
+       order_items.shipping_limit_date (fecha límite de envío) y la tabla
+       suppliers, que no está enlazada con pedidos ni productos.
+       -> El análisis por "transportista" no es posible; se hace por ZONA
+          (estado y ciudad del cliente). */
+SELECT table_name, column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'ecommerce_schema'
+  AND (column_name ILIKE '%carrier%'  OR column_name ILIKE '%transport%'
+    OR column_name ILIKE '%shipp%'    OR column_name ILIKE '%logist%'
+    OR column_name ILIKE '%seller%'   OR column_name ILIKE '%supplier%')
+ORDER BY table_name, column_name;
+
+
+/* 0.2 Pedidos por estado, fechas que faltan e incoherencias */
+SELECT
+    order_status,
+    COUNT(*)                                                      AS pedidos,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2)            AS pct_pedidos,
+    COUNT(*) FILTER (WHERE order_delivered_customer_date IS NULL) AS sin_fecha_entrega,
+    COUNT(*) FILTER (WHERE order_estimated_delivery_date IS NULL) AS sin_fecha_prometida,
+    COUNT(*) FILTER (WHERE order_delivered_customer_date
+                         < order_purchase_timestamp)              AS entrega_antes_de_compra
+FROM ecommerce_schema.orders
+GROUP BY order_status
+ORDER BY pedidos DESC;
+
+
+/* ---------------------------------------------------------------------
+   1. KPIs GLOBALES DE CUMPLIMIENTO (pedidos entregados)
+   --------------------------------------------------------------------- */
+WITH entregados AS (
+    SELECT
+        order_id,
+        order_delivered_customer_date::date - order_purchase_timestamp::date      AS dias_entrega_real,
+        order_estimated_delivery_date::date - order_purchase_timestamp::date      AS dias_prometidos,
+        order_delivered_customer_date::date - order_estimated_delivery_date::date AS dias_retraso
+    FROM ecommerce_schema.orders
+    WHERE order_status = 'delivered'
+      AND order_delivered_customer_date IS NOT NULL
+      AND order_estimated_delivery_date IS NOT NULL
+)
+SELECT
+    COUNT(*)                                                        AS pedidos_entregados,
+    COUNT(*) FILTER (WHERE dias_retraso > 0)                        AS entregas_tardias,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE dias_retraso > 0) / COUNT(*), 2) AS pct_tardias,
+    ROUND(AVG(dias_retraso) FILTER (WHERE dias_retraso > 0), 1)     AS retraso_medio_tardias_dias,
+    ROUND(AVG(dias_entrega_real), 1)                                AS tiempo_medio_entrega_dias,
+    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY dias_entrega_real)  AS mediana_entrega_dias,
+    ROUND(AVG(dias_prometidos), 1)                                  AS plazo_medio_prometido_dias,
+    ROUND(AVG(-dias_retraso), 1)                                    AS margen_medio_dias -- >0 = llega antes de lo prometido
+FROM entregados;
+
+
+/* ---------------------------------------------------------------------
+   2. DISTRIBUCIÓN DEL RETRASO
+      ¿Los retrasos son leves o graves? (pedidos entregados)
+   --------------------------------------------------------------------- */
+WITH entregados AS (
+    SELECT order_delivered_customer_date::date - order_estimated_delivery_date::date AS dias_retraso
+    FROM ecommerce_schema.orders
+    WHERE order_status = 'delivered'
+      AND order_delivered_customer_date IS NOT NULL
+      AND order_estimated_delivery_date IS NOT NULL
+)
+SELECT
+    CASE
+        WHEN dias_retraso <= -7 THEN '1. 7+ días antes'
+        WHEN dias_retraso <=  0 THEN '2. A tiempo (0-6 días antes)'
+        WHEN dias_retraso <=  3 THEN '3. Tarde 1-3 días'
+        WHEN dias_retraso <=  7 THEN '4. Tarde 4-7 días'
+        ELSE                         '5. Tarde > 7 días'
+    END                                                  AS tramo,
+    COUNT(*)                                             AS pedidos,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2)   AS pct
+FROM entregados
+GROUP BY tramo
+ORDER BY tramo;
+
+
+/* ---------------------------------------------------------------------
+   3. EVOLUCIÓN MENSUAL
+      ¿El problema es puntual (picos de demanda) o estructural?
+   --------------------------------------------------------------------- */
+SELECT
+    TO_CHAR(order_purchase_timestamp, 'YYYY-MM')                     AS mes_compra,
+    COUNT(*)                                                         AS pedidos_entregados,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE order_delivered_customer_date::date
+                                       > order_estimated_delivery_date::date) / COUNT(*), 2) AS pct_tardias,
+    ROUND(AVG(order_delivered_customer_date::date - order_purchase_timestamp::date), 1)       AS tiempo_medio_entrega_dias
+FROM ecommerce_schema.orders
+WHERE order_status = 'delivered'
+  AND order_delivered_customer_date IS NOT NULL
+  AND order_estimated_delivery_date IS NOT NULL
+GROUP BY mes_compra
+HAVING COUNT(*) >= 100              -- quitamos meses con muy pocos pedidos
+ORDER BY mes_compra;
+
+
+/* ---------------------------------------------------------------------
+   4. PEDIDOS PENDIENTES / NO ENTREGADOS
+      Cancelados e indisponibles se separan de los que siguen "en curso"
+      (shipped, invoiced, processing, created, approved). Marcamos los
+      que a la fecha de corte ya han superado la fecha prometida.
+   --------------------------------------------------------------------- */
+WITH corte AS (
+    SELECT MAX(order_purchase_timestamp)::date AS fecha_corte
+    FROM ecommerce_schema.orders
+)
+SELECT
+    o.order_status,
+    CASE WHEN o.order_status IN ('canceled','unavailable')
+         THEN 'Cerrado sin entrega' ELSE 'En curso' END                  AS tipo,
+    COUNT(*)                                                             AS pedidos,
+    COUNT(*) FILTER (WHERE o.order_estimated_delivery_date::date < c.fecha_corte) AS ya_fuera_de_plazo,
+    ROUND(AVG(c.fecha_corte - o.order_purchase_timestamp::date), 0)      AS antiguedad_media_dias
+FROM ecommerce_schema.orders o
+CROSS JOIN corte c
+WHERE o.order_delivered_customer_date IS NULL
+GROUP BY o.order_status, tipo
+ORDER BY tipo DESC, pedidos DESC;
+
+
+/* ---------------------------------------------------------------------
+   5. DIFERENCIAS POR ZONA (estado del cliente)
+      Solo estados con >= 300 pedidos entregados (fiabilidad del %).
+      Incluye el plazo prometido: si una zona tiene más tardías con un
+      plazo prometido más largo, el problema es de capacidad/ruta; si el
+      plazo prometido es corto, el problema es de promesa (SLA).
+   --------------------------------------------------------------------- */
+WITH resenas AS (                 -- 1 nota por pedido
+    SELECT order_id, AVG(review_score) AS nota
+    FROM ecommerce_schema.order_reviews
+    GROUP BY order_id
+),
+porte AS (                        -- coste de envío por pedido
+    SELECT order_id, SUM(freight_value) AS flete
+    FROM ecommerce_schema.order_items
+    GROUP BY order_id
+)
+SELECT
+    cu.customer_state                                                       AS estado,
+    COUNT(*)                                                                AS pedidos_entregados,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE o.order_delivered_customer_date::date
+                                       > o.order_estimated_delivery_date::date) / COUNT(*), 2) AS pct_tardias,
+    ROUND(AVG(o.order_delivered_customer_date::date - o.order_purchase_timestamp::date), 1)    AS tiempo_medio_entrega_dias,
+    ROUND(AVG(o.order_estimated_delivery_date::date - o.order_purchase_timestamp::date), 1)    AS plazo_medio_prometido_dias,
+    ROUND(AVG(p.flete)::numeric, 2)                                         AS flete_medio,
+    ROUND(AVG(r.nota), 2)                                                   AS nota_media
+FROM ecommerce_schema.orders o
+JOIN ecommerce_schema.customers cu ON cu.customer_id = o.customer_id
+LEFT JOIN resenas r ON r.order_id = o.order_id
+LEFT JOIN porte   p ON p.order_id = o.order_id
+WHERE o.order_status = 'delivered'
+  AND o.order_delivered_customer_date IS NOT NULL
+  AND o.order_estimated_delivery_date IS NOT NULL
+GROUP BY cu.customer_state
+HAVING COUNT(*) >= 300
+ORDER BY pct_tardias DESC;
+
+
+/* ---------------------------------------------------------------------
+   6. CIUDADES CRÍTICAS
+      Ciudades con volumen relevante (>= 500 pedidos) ordenadas por %
+      de tardías: candidatas a revisión de rutas/capacidad.
+   --------------------------------------------------------------------- */
+SELECT
+    cu.customer_city                                                        AS ciudad,
+    cu.customer_state                                                       AS estado,
+    COUNT(*)                                                                AS pedidos_entregados,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE o.order_delivered_customer_date::date
+                                       > o.order_estimated_delivery_date::date) / COUNT(*), 2) AS pct_tardias,
+    ROUND(AVG(o.order_delivered_customer_date::date - o.order_purchase_timestamp::date), 1)    AS tiempo_medio_entrega_dias
+FROM ecommerce_schema.orders o
+JOIN ecommerce_schema.customers cu ON cu.customer_id = o.customer_id
+WHERE o.order_status = 'delivered'
+  AND o.order_delivered_customer_date IS NOT NULL
+  AND o.order_estimated_delivery_date IS NOT NULL
+GROUP BY cu.customer_city, cu.customer_state
+HAVING COUNT(*) >= 500
+ORDER BY pct_tardias DESC
+LIMIT 10;
+
+----------------------------------------------------------------------
+   7. IMPACTO EN EL CLIENTE: nota de reseña según el retraso
+      ¿Cuánto castiga el cliente un retraso? Incluye pedidos no
+      entregados (excepto cancelados).
+   --------------------------------------------------------------------- 
+WITH resenas AS (
+    SELECT order_id, AVG(review_score) AS nota
+    FROM ecommerce_schema.order_reviews
+    GROUP BY order_id
+),
+tramos AS (
+    SELECT
+        o.order_id,
+        CASE
+            WHEN o.order_delivered_customer_date IS NULL                                        THEN '5. No entregado'
+            WHEN o.order_delivered_customer_date::date - o.order_estimated_delivery_date::date <= 0 THEN '1. A tiempo'
+            WHEN o.order_delivered_customer_date::date - o.order_estimated_delivery_date::date <= 3 THEN '2. Retraso 1-3 días'
+            WHEN o.order_delivered_customer_date::date - o.order_estimated_delivery_date::date <= 7 THEN '3. Retraso 4-7 días'
+            ELSE                                                                                     '4. Retraso > 7 días'
+        END AS tramo_entrega
+    FROM ecommerce_schema.orders o
+    WHERE o.order_status <> 'canceled'
+)
+SELECT
+    t.tramo_entrega,
+    COUNT(*)                                                         AS pedidos_con_resena,
+    ROUND(AVG(r.nota), 2)                                            AS nota_media,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE r.nota <= 2) / COUNT(*), 1) AS pct_resenas_negativas_1_2
+FROM tramos t
+JOIN resenas r ON r.order_id = t.order_id
+GROUP BY t.tramo_entrega
+ORDER BY t.tramo_entrega;
+
+
+
+
+
+
+
+
+
+
+
+
